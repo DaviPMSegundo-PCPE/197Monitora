@@ -1,0 +1,26 @@
+# Ignorar node_modules de outras pastas
+frontend/node_modules
+web/node_modules
+
+# Ignorar arquivos de desenvolvimento Python (stack antigo)
+backend/
+infra/
+*.py
+*.pyc
+__pycache__/
+.venv/
+venv/
+
+# Ignorar logs e temporários
+*.log
+.DS_Store
+.git/
+.gitignore
+
+# Ignorar docs
+*.md
+!README.md
+
+# Ignorar outros dockerfiles redundantes
+Dockerfile
+docker-compose.legacy.yml

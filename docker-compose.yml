@@ -1,0 +1,153 @@
+
+# ============================================================
+# Estratégia de escala: containers/instâncias antes de microserviços
+#
+# Para escalar a API horizontalmente (evento de alto volume):
+#   docker compose up -d --scale api=3
+#
+# Pré-requisito: remover `container_name` do serviço `api` e
+# usar um load-balancer (nginx/traefik) na frente.
+# Redis garante stateless: sessões, cache e rate-limit compartilhados.
+# ============================================================
+
+services:
+  # 🗄️ PostgreSQL - Fonte de verdade
+  postgres:
+    image: postgres:16-alpine
+    container_name: monitora-postgres
+    environment:
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      POSTGRES_DB: ${DB_NAME:-monitora_dev}
+      POSTGRES_INITDB_ARGS: "-c shared_buffers=256MB -c max_connections=200"
+    ports:
+      - '5432:5432'
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - monitora-network
+
+  # 🔴 Redis - Cache de leitura, sessão, rate-limit, revogação de token e filas
+  redis:
+    image: redis:7-alpine
+    container_name: monitora-redis
+    command: >
+      redis-server
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+      --appendonly yes
+    ports:
+      - '6379:6379'
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - monitora-network
+
+  # 🟢 API NestJS — stateless, escalável horizontalmente
+  #
+  # Para rodar múltiplas réplicas (requer nginx/traefik na frente):
+  #   docker compose up -d --scale api=3
+  # (remover container_name ao usar scale > 1)
+  api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    container_name: monitora-api
+    environment:
+      - NODE_ENV=${ENVIRONMENT:-development}
+      - PORT=3000
+      - DATABASE_URL=postgresql://${DB_USER:-postgres}:${DB_PASSWORD:?DB_PASSWORD is required}@postgres:5432/${DB_NAME:-monitora_dev}?schema=public
+      - REDIS_URL=redis://redis:6379
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
+      - JWT_EXPIRES_IN=${JWT_EXPIRES_IN:-24h}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:9000,http://localhost:5173}
+      - BCRYPT_ROUNDS=${BCRYPT_ROUNDS:-12}
+      - TELEGRAM_BOT_ENABLED=${TELEGRAM_BOT_ENABLED:-false}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_ADMIN_ID=${TELEGRAM_ADMIN_ID:-}
+      - SEED_SUPERADMIN_LOGIN=${SEED_SUPERADMIN_LOGIN:-superadmin}
+      - SEED_SUPERADMIN_EMAIL=${SEED_SUPERADMIN_EMAIL:-}
+      - SEED_SUPERADMIN_PASSWORD=${SEED_SUPERADMIN_PASSWORD:-}
+      - SEED_SUPERADMIN_NAME=${SEED_SUPERADMIN_NAME:-}
+      - SEED_SUPERADMIN_FORCE_CHANGE=${SEED_SUPERADMIN_FORCE_CHANGE:-true}
+    ports:
+      - '3000:3000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3000/health',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # Usa CMD do Dockerfile (entrypoint.sh: migrate → seed → node dist/main)
+    restart: unless-stopped
+    networks:
+      - monitora-network
+
+  # 🌐 Web Frontend Vue 3
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    container_name: monitora-web
+    ports:
+      - '9000:9000'
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - monitora-network
+
+  # 🤖 Telegram Bot Worker — instância única (não escala horizontalmente)
+  bot:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    container_name: monitora-bot
+    environment:
+      - NODE_ENV=${ENVIRONMENT:-development}
+      - DATABASE_URL=postgresql://${DB_USER:-postgres}:${DB_PASSWORD:?DB_PASSWORD is required}@postgres:5432/${DB_NAME:-monitora_dev}?schema=public
+      - REDIS_URL=redis://redis:6379
+      - TELEGRAM_BOT_ENABLED=${TELEGRAM_BOT_ENABLED:-false}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_ADMIN_ID=${TELEGRAM_ADMIN_ID:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    # Bot-worker pula migrations e seed — só inicia o worker
+    command: ["node", "dist/worker.main"]
+    restart: unless-stopped
+    networks:
+      - monitora-network
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+
+networks:
+  monitora-network:
+    driver: bridge
